@@ -2,7 +2,7 @@
 
 **独立、轻量、可本地部署的 Rust OCR 推理库。** 从 [eFootball Bot V2](https://github.com/idhuanxiang/efootball-bot) 的 GoRustOcr 模块提取，基于 PP-OCRv6 与 ONNX Runtime，不需要游戏客户端、截图采集、YOLO、Python 推理服务或网络服务。
 
-> **署名与引用要求：** 使用、引用、转载、二次开发或重新分发本项目时，请保留项目名称 **GoRustOcr**，标明 OCR 项目维护者 **Henry（[@idhuanxiang](https://github.com/idhuanxiang)）**，同时保留来源项目原始作者 **Dabao#1392（[原项目](https://github.com/abababaaaa/efootball-bot)）** 的署名及来源链接。不得移除署名或违反原项目条款进行商业化分发。详见 [UPSTREAM-TERMS.txt](UPSTREAM-TERMS.txt)。
+> **署名与引用要求：** 使用、引用、转载、二次开发或重新分发本项目时，请保留项目名称 **GoRustOcr**，标明 OCR 项目维护者 **Henry（[@idhuanxiang](https://github.com/idhuanxiang)）**，并遵循来源项目条款。不得移除署名或违反原项目条款进行商业化分发。详见 [UPSTREAM-TERMS.txt](UPSTREAM-TERMS.txt)。
 
 ## 特性
 
