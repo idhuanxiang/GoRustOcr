@@ -68,7 +68,6 @@ Ok(())
 
 - OCR 项目维护：**Henry**（[@idhuanxiang](https://github.com/idhuanxiang)）
 - 提取来源：[eFootball Bot V2](https://github.com/idhuanxiang/efootball-bot)
-- 来源项目原作者：**Dabao#1392**（[abababaaaa/efootball-bot](https://github.com/abababaaaa/efootball-bot)）
 - 上游依赖：[ONNX Runtime](https://github.com/microsoft/onnxruntime)、[ort](https://github.com/pykeio/ort)、[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)、[Rayon](https://github.com/rayon-rs/rayon)
 
 公开源码不等于授予新的开源许可或商业授权。保留 [原项目条款与署名](UPSTREAM-TERMS.txt)；第三方模型、字典与运行库遵循各自许可。欢迎通过 GitHub Issues 反馈 OCR 库问题，请勿上传包含私人信息的训练数据或截图。
