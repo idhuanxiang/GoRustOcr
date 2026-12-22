@@ -38,10 +38,13 @@ struct ColumnBlock {
 }
 pub(super) struct Resampler {
     columns: Vec<Sample>,
+    rows: Vec<Sample>,
+    row_layout: Option<(usize, usize)>,
     // Cache geometry only. Pixels and the output tensor are refreshed on every call.
-    column_layout: Option<(usize, usize, usize, bool)>,
+    column_layout: Option<(usize, usize, bool)>,
     padding: [f32; 3],
     lut: [[f32; 256]; 3],
+    norm: [(f32, f32); 3],
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
     #[cfg(target_arch = "x86_64")]
@@ -56,9 +59,12 @@ impl Resampler {
         let padding = if pad_black { lut.map(|channel| channel[0]) } else { [0.0; 3] };
         Self {
             columns: Vec::new(),
+            rows: Vec::new(),
+            row_layout: None,
             column_layout: None,
             padding,
             lut,
+            norm,
             #[cfg(target_arch = "x86_64")]
             avx2: std::is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "x86_64")]
@@ -74,6 +80,18 @@ impl Resampler {
         pitch: usize,
         out: &mut [f32],
     ) {
+        self.write_with_pool(img, crop, size, pitch, out, None);
+    }
+
+    pub(super) fn write_with_pool(
+        &mut self,
+        img: &Bgra<'_>,
+        crop: Region,
+        size: (usize, usize),
+        pitch: usize,
+        out: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
         let (w, h) = size;
         let plane = out.len() / 3;
         let (red, rest) = out.split_at_mut(plane);
@@ -86,25 +104,33 @@ impl Resampler {
                 }
             }
         }
-        let sy = crop.h as f32 / h as f32;
+        // Relative coordinates are valid across stride and origin changes.
+        // Both AVX2 and scalar paths still read this frame's pixels.
+        if self.row_layout != Some((crop.h, h)) {
+            let sy = crop.h as f32 / h as f32;
+            self.rows.clear();
+            self.rows.extend((0..h).map(|y| sample(y, sy, crop.h)));
+            self.row_layout = Some((crop.h, h));
+        }
         #[cfg(target_arch = "x86_64")]
         let vectorize = self.avx2 && img.stride <= i32::MAX as u32;
         #[cfg(not(target_arch = "x86_64"))]
         let vectorize = false;
-        let column_layout = (crop.x, crop.w, w, vectorize);
+        // Index from each crop origin so translated equal-size lines reuse the same SIMD map.
+        let column_layout = (crop.w, w, vectorize);
         if self.column_layout != Some(column_layout) {
             let sx = crop.w as f32 / w as f32;
             self.columns.clear();
             self.columns.extend((0..w).map(|x| {
                 let mut s = sample(x, sx, crop.w);
-                s.left = (crop.x + s.left) * 4;
-                s.right = (crop.x + s.right) * 4;
+                s.left *= 4;
+                s.right *= 4;
                 s
             }));
             #[cfg(target_arch = "x86_64")]
             if vectorize {
                 self.blocks.clear();
-                self.blocks.extend(self.columns.chunks_exact(8).map(|lane| ColumnBlock {
+                self.blocks.extend(self.columns.as_chunks::<8>().0.iter().map(|lane| ColumnBlock {
                     left: std::array::from_fn(|x| lane[x].left as i32),
                     right: std::array::from_fn(|x| lane[x].right as i32),
                     weights: std::array::from_fn(|x| lane[x].weight),
@@ -113,35 +139,58 @@ impl Resampler {
             self.column_layout = Some(column_layout);
         }
         let stride = img.stride as usize;
-        for y in 0..h {
-            let s = sample(y, sy, crop.h);
-            let top = &img.data[(crop.y + s.left) * stride..];
-            let bottom = &img.data[(crop.y + s.right) * stride..];
-            let row = y * pitch;
-            #[cfg(target_arch = "x86_64")]
-            let start = if vectorize {
-                // Each horizontal sample reads one complete BGRA pixel in a validated row.
-                unsafe {
-                    avx2_row(&self.blocks, top, bottom, s.weight,
-                        (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
-                        &self.lut,
-                    )
-                }
-            } else {
-                0
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let start = 0;
-            for (x, &Sample { left, right, weight }) in self.columns.iter().enumerate().skip(start) {
-                let pixel = |channel: usize| {
-                    let a = top[left + channel] as f32 * (1.0 - weight) + top[right + channel] as f32 * weight;
-                    let b = bottom[left + channel] as f32 * (1.0 - weight) + bottom[right + channel] as f32 * weight;
-                    (a * (1.0 - s.weight) + b * s.weight).round().clamp(0.0, 255.0) as usize
+        // Borrow idle recognition workers only for large detector inputs.
+        // Keep global row coordinates so band edges sample identical pixels.
+        let render = |offset: usize, red: &mut [f32], green: &mut [f32], blue: &mut [f32]| {
+            for y in 0..red.len() / pitch {
+                let s = self.rows[offset + y];
+                let top = &img.data[(crop.y + s.left) * stride + crop.x * 4..];
+                let bottom = &img.data[(crop.y + s.right) * stride + crop.x * 4..];
+                let row = y * pitch;
+                #[cfg(target_arch = "x86_64")]
+                let start = if vectorize {
+                    // Each horizontal sample reads one complete BGRA pixel in a validated row.
+                    unsafe {
+                        avx2_row(&self.blocks, top, bottom, s.weight,
+                            (&mut red[row..row + w], &mut green[row..row + w], &mut blue[row..row + w]),
+                            self.norm,
+                        )
+                    }
+                } else {
+                    0
                 };
-                red[row + x] = self.lut[0][pixel(2)];
-                green[row + x] = self.lut[1][pixel(1)];
-                blue[row + x] = self.lut[2][pixel(0)];
+                #[cfg(not(target_arch = "x86_64"))]
+                let start = 0;
+                for (x, &Sample { left, right, weight }) in self.columns.iter().enumerate().skip(start) {
+                    let pixel = |channel: usize| {
+                        let a = top[left + channel] as f32 * (1.0 - weight) + top[right + channel] as f32 * weight;
+                        let b = bottom[left + channel] as f32 * (1.0 - weight) + bottom[right + channel] as f32 * weight;
+                        (a * (1.0 - s.weight) + b * s.weight).round().clamp(0.0, 255.0) as usize
+                    };
+                    red[row + x] = self.lut[0][pixel(2)];
+                    green[row + x] = self.lut[1][pixel(1)];
+                    blue[row + x] = self.lut[2][pixel(0)];
+                }
             }
+        };
+        let (red, green, blue) = (&mut red[..h * pitch], &mut green[..h * pitch], &mut blue[..h * pitch]);
+        if let Some(pool) = pool.filter(|_| w * h >= 192 * 1024) {
+            let rows = h.div_ceil(pool.current_num_threads() + 1);
+            let band = rows * pitch;
+            pool.in_place_scope(|scope| {
+                let (r0, rs) = red.split_at_mut(band);
+                let (g0, gs) = green.split_at_mut(band);
+                let (b0, bs) = blue.split_at_mut(band);
+                for (i, ((r, g), b)) in rs.chunks_mut(band)
+                    .zip(gs.chunks_mut(band)).zip(bs.chunks_mut(band)).enumerate()
+                {
+                    let task = &render;
+                    scope.spawn(move |_| task((i + 1) * rows, r, g, b));
+                }
+                render(0, r0, g0, b0);
+            });
+        } else {
+            render(0, red, green, blue);
         }
     }
 }
@@ -154,15 +203,26 @@ unsafe fn avx2_row(
     bottom: &[u8],
     vertical: f32,
     channels: (&mut [f32], &mut [f32], &mut [f32]),
-    lut: &[[f32; 256]; 3],
+    norm: [(f32, f32); 3],
 ) -> usize {
     use std::arch::x86_64::*;
     let (red, green, blue) = channels;
     let one = _mm256_set1_ps(1.0);
     let half = _mm256_set1_ps(0.5);
+    let v255 = _mm256_set1_ps(255.0);
     let max_byte = _mm256_set1_epi32(255);
     let y = _mm256_set1_ps(vertical);
     let one_minus_y = _mm256_sub_ps(one, y);
+    let means = [
+        _mm256_set1_ps(norm[0].0),
+        _mm256_set1_ps(norm[1].0),
+        _mm256_set1_ps(norm[2].0),
+    ];
+    let stds = [
+        _mm256_set1_ps(norm[0].1),
+        _mm256_set1_ps(norm[1].1),
+        _mm256_set1_ps(norm[2].1),
+    ];
     for (i, block) in blocks.iter().enumerate() {
         let left = _mm256_loadu_si256(block.left.as_ptr().cast());
         let right = _mm256_loadu_si256(block.right.as_ptr().cast());
@@ -190,7 +250,10 @@ unsafe fn avx2_row(
             let breakpoint = _mm256_add_ps(_mm256_cvtepi32_ps(truncated), half);
             let round_up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(v, breakpoint));
             let indexes = _mm256_min_epi32(_mm256_sub_epi32(truncated, round_up), max_byte);
-            let normalized = _mm256_i32gather_ps::<4>(lut[channel].as_ptr(), indexes);
+            let normalized = _mm256_div_ps(
+                _mm256_sub_ps(_mm256_div_ps(_mm256_cvtepi32_ps(indexes), v255), means[channel]),
+                stds[channel],
+            );
             _mm256_storeu_ps(dst.as_mut_ptr().add(i * 8), normalized);
         }
     }
@@ -217,11 +280,54 @@ mod tests {
         vectorized.write(&frame, crop, (13, 9), 16, &mut second);
         assert_eq!(first, second);
     }
+
+    #[test]
+    fn avx2_norm_matches_scalar_lut_bit_exactly_for_all_bytes() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut pixels = vec![0u8; 256 * 4];
+        for v in 0..256usize {
+            let b = v as u8;
+            pixels[v * 4] = b;
+            pixels[v * 4 + 1] = b;
+            pixels[v * 4 + 2] = b;
+            pixels[v * 4 + 3] = 255;
+        }
+        let frame = Bgra { data: &pixels, w: 256, h: 1, stride: 256 * 4 };
+        let crop = Region { x: 0, y: 0, w: 256, h: 1 };
+        for norm in [DET_NORM, REC_NORM] {
+            let mut scalar = Resampler::new(norm, true);
+            scalar.avx2 = false;
+            let mut vectorized = Resampler::new(norm, true);
+            let (mut expected, mut actual) = (vec![0.0f32; 3 * 256], vec![0.0f32; 3 * 256]);
+            scalar.write(&frame, crop, (256, 1), 256, &mut expected);
+            vectorized.write(&frame, crop, (256, 1), 256, &mut actual);
+            assert!(
+                expected.iter().zip(&actual).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "bit-exact mismatch between scalar LUT and AVX2 normalization"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn parallel_bands_match_serial_with_stride_padding_and_uneven_tail() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let pixels: Vec<u8> = (0..(720 * 510 * 4)).map(|n| (n * 173 + n / 17) as u8).collect();
+        let frame = Bgra { data: &pixels, w: 715, h: 510, stride: 720 * 4 };
+        let crop = Region { x: 3, y: 7, w: 698, h: 499 };
+        let mut serial = vec![f32::NAN; 3 * 544 * 416];
+        let mut parallel = serial.clone();
+        let mut resize = Resampler::new(DET_NORM, true);
+        resize.write(&frame, crop, (517, 397), 544, &mut serial);
+        resize.write_with_pool(&frame, crop, (517, 397), 544, &mut parallel, Some(&pool));
+        assert!(serial.iter().zip(parallel).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     #[test]
     fn cached_layout_preserves_tensor_when_pixels_stride_or_region_change() {

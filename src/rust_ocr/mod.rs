@@ -1,5 +1,70 @@
-//! In-process PP-OCRv6 for game frames. The host supplies the shared ORT runtime.
+//! In-process PP-OCRv6. The caller supplies the local ORT runtime.
 mod image;
+mod reuse;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode { Full, Menu, Field, Card }
+
+mod recognition;
+mod digits;
+use recognition::{Recognition, recognize_parallel};
+use std::time::{Duration, Instant};
+
+/// Wall times for the last successful full OCR request, excluding image capture.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct OcrTimings {
+    pub preprocess: Duration,
+    pub detect: Duration,
+    pub boxes: Duration,
+    pub recognize: Duration,
+    pub reread: Duration,
+    pub lines: usize,
+    pub cached: usize,
+}
+
+impl OcrTimings {
+    /// Preprocessing duration (image resize and normalization).
+    #[must_use]
+    pub fn prep(&self) -> Duration {
+        self.preprocess
+    }
+
+    /// Model inference duration (detector + recognizer + optional reread).
+    #[must_use]
+    pub fn infer(&self) -> Duration {
+        self.detect + self.recognize + self.reread
+    }
+
+    /// Postprocessing duration (connected-components box extraction).
+    #[must_use]
+    pub fn post(&self) -> Duration {
+        self.boxes
+    }
+
+    /// Total wall time across prep, infer, and post stages.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.prep() + self.infer() + self.post()
+    }
+}
+
+#[test]
+fn ocr_timings_breakdown_matches_total() {
+    let t = OcrTimings {
+        preprocess: Duration::from_millis(4),
+        detect: Duration::from_millis(12),
+        boxes: Duration::from_millis(3),
+        recognize: Duration::from_millis(15),
+        reread: Duration::from_millis(2),
+        lines: 8,
+        cached: 3,
+    };
+    assert_eq!(t.prep(), Duration::from_millis(4));
+    assert_eq!(t.infer(), Duration::from_millis(29));
+    assert_eq!(t.post(), Duration::from_millis(3));
+    assert_eq!(t.total(), Duration::from_millis(36));
+}
+
 mod text;
 
 use std::{error::Error, fs, path::Path, sync::Arc};
@@ -16,6 +81,8 @@ use text::{Components, Decoder, TextBox};
 
 const LINE_HEIGHT: usize = 48;
 struct LineProfile {
+    direct_batches: bool,
+    parallel_resize: bool,
     max_width: usize,
     bucket_width: usize,
     batch_size: usize,
@@ -24,13 +91,14 @@ struct LineProfile {
 impl LineProfile {
     fn for_tier(tiny: bool) -> Self {
         if tiny {
-            Self { max_width: 320, bucket_width: 48, batch_size: 16 }
+            Self { direct_batches: true, parallel_resize: true, max_width: 320, bucket_width: 48, batch_size: 16 }
         } else {
-            Self { max_width: 640, bucket_width: 32, batch_size: 4 }
+            Self { direct_batches: false, parallel_resize: false, max_width: 640, bucket_width: 32, batch_size: 4 }
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct Line {
     bounds: TextBox,
     crop: Region,
@@ -38,20 +106,95 @@ struct Line {
     padded_width: usize,
 }
 
+// Resampler::write overwrites every active element including all padding.
+// Never shrink between detector and recognition calls, or expose the tail to ORT.
+fn tensor_view(storage: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if storage.len() < len { storage.resize(len, 0.0); }
+    &mut storage[..len]
+}
+
+// Normalized detector pixels are finite. Compare small blocks without a
+// per-element branch, but stop on the first changed block during transitions.
+fn same_input(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.chunks(128).zip(b.chunks(128)).all(|(x, y)| {
+        x.iter().zip(y).fold(true, |same, (u, v)| same & (u == v))
+    })
+}
+
+#[test]
+fn detector_comparison_checks_all_blocks_and_tail() {
+    let a = vec![0.5; 259];
+    assert!(same_input(&a, &a));
+    assert!(!same_input(&a, &a[..258]));
+    for i in [0, 127, 128, 255, 258] {
+        let mut b = a.clone();
+        b[i] = 0.51;
+        assert!(!same_input(&a, &b));
+    }
+}
+
+// A single packed frame may survive one intervening menu. Its result
+// is independent of the most recent detector tensor and line boxes.
+struct MenuResult {
+    words: Vec<Word>,
+    lines: usize,
+    interrupted: bool,
+}
+
 pub(crate) struct RustOcr {
+    pub(super) timings: OcrTimings,
+    pool: Option<rayon::ThreadPool>,
+    cache: reuse::MenuCache,
+    prior: reuse::MenuCache,
+    line_reuse: reuse::LineReuse,
+    scratch: reuse::Scratch,
+    reviewer: Option<Option<Box<Recognition>>>,
+    pub(super) review_counts: (u64, u64),
+    review_threads: usize,
     detector: Session,
     recognizer: Recognition,
+    batch_outputs: Vec<Vec<Word>>,
+    line_output: Vec<Word>,
     parallel_recognition: Vec<(Recognition, Vec<f32>)>,
     limit: usize,
     profile: LineProfile,
     det_resize: Resampler,
+    menu_detector_input: Vec<f32>,
+    menu_idle: u8,
+    menu_words: Option<MenuResult>,
+    menu_pixels: Vec<u8>,
+    menu_layout: Option<(u32, u32)>,
     tensor: Vec<f32>,
     components: Components,
     boxes: Vec<TextBox>,
     lines: Vec<Line>,
 }
 
+fn load_dictionary(dict: &Path) -> Result<Arc<[String]>, Box<dyn Error>> {
+    let dict: Vec<String> = fs::read_to_string(dict)?
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if dict.is_empty() {
+        return Err("OCR dictionary is empty".into());
+    }
+    Ok(dict.into())
+}
+
+fn lower_current_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 impl RustOcr {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         env: &Environment,
         det: &Path,
@@ -60,30 +203,45 @@ impl RustOcr {
         limit: u32,
         threads: usize,
         tiny: bool,
+        intra_op_spinning: bool,
+        ep: crate::backend::Ep,
+        device: Option<i32>,
     ) -> Result<Self, Box<dyn Error>> {
-        let session = |threads: usize| -> Result<SessionBuilder, Box<dyn Error>> {
-            Ok(Session::builder(env)?
+        let session = |threads: usize, ep: crate::backend::Ep| -> Result<SessionBuilder, Box<dyn Error>> {
+            if ep != crate::backend::Ep::Cpu {
+                // DirectML schedules the graph sequentially; keep full CPU budget on fallback.
+                let intra = if ep == crate::backend::Ep::Dml { 1 } else { threads };
+                return crate::backend::provider_builder(env, ep, intra, device);
+            }
+            let builder = Session::builder(env)?
                 .with_intra_threads(threads.max(1))?
-                .with_intra_op_spinning(true)?
-                .with_config_entry("session.intra_op.spin_duration_us", "150")?)
+                .with_intra_op_spinning(intra_op_spinning)?;
+            if intra_op_spinning {
+                Ok(builder
+                    .with_config_entry("session.intra_op.spin_duration_us", "150")?
+                    .with_config_entry("session.intra_op.spin_backoff_max", "8")?)
+            } else {
+                Ok(builder)
+            }
         };
-        let dict: Vec<String> = fs::read_to_string(dict)?
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if dict.is_empty() {
-            return Err("OCR dictionary is empty".into());
-        }
-        // Small has a larger vocabulary and benefits from running several line
-        // groups concurrently. Each ORT session gets a share of the CPU budget.
-        let count = if tiny { 1 } else { (threads / 2).clamp(1, 4) };
+        let dict = load_dictionary(dict)?;
+        // Share the existing thread budget across independent width groups.
+        // Keep a single Tiny session on machines with a small CPU budget.
+        // Dynamic-width line batches are latency-bound on DirectML. Keep GPU detection,
+        // but run recognition in the same bounded CPU pool as the CPU path.
+        let rec_ep = if ep == crate::backend::Ep::Dml { crate::backend::Ep::Cpu } else { ep };
+        // Tiny with >=4 threads splits CPU line recognition across workers (2..4).
+        // Machines with fewer than 4 threads stay on a single Tiny session.
+        let split_tiny = tiny && threads >= 4 && rec_ep == crate::backend::Ep::Cpu;
+        let count = if rec_ep != crate::backend::Ep::Cpu || (tiny && !split_tiny) {
+            1
+        } else {
+            (threads / 2).clamp(1, 4)
+        };
         let rec_threads = (threads / count).max(1);
-        let dict: Arc<[String]> = dict.into();
         let weights = (count > 1).then(PrepackedWeights::new);
         let open_rec = |threads| -> Result<Recognition, Box<dyn Error>> {
-            let mut builder = session(threads)?;
+            let mut builder = session(threads, rec_ep)?;
             if let Some(weights) = &weights {
                 builder = builder.with_prepacked_weights(weights)?;
             }
@@ -94,25 +252,59 @@ impl RustOcr {
                 decoder: Decoder::default(),
             })
         };
-        let detector = session(threads)?.commit_from_file(det)?;
+        let detector = session(threads, ep)?.commit_from_file(det)?;
         let recognizer = open_rec(rec_threads)?;
         let mut parallel_recognition = Vec::with_capacity(count - 1);
         for _ in 1..count {
             match open_rec(rec_threads) {
                 Ok(worker) => parallel_recognition.push((worker, Vec::new())),
                 Err(err) => {
-                    eprintln!("[v2-vision] 无法增加 Small OCR 并行会话：{err}");
+                    let tier = if split_tiny { "Tiny" } else { "Small" };
+                    eprintln!("[GoRustOcr] 无法增加 {tier} OCR 并行会话：{err}");
                     break;
                 }
             }
         }
+        // The caller handles lane 0. Never create a process-wide Rayon pool.
+        let pool = if parallel_recognition.is_empty() {
+            None
+        } else {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(parallel_recognition.len())
+                .thread_name(|i| format!("ocr-rec-{i}"))
+                .start_handler(|_| lower_current_thread_priority())
+                .build().ok()
+        };
+        if pool.is_none() {
+            parallel_recognition.clear();
+        }
         Ok(Self {
+            timings: OcrTimings::default(),
+            pool,
+            cache: reuse::MenuCache::default(),
+            prior: reuse::MenuCache::default(),
+            line_reuse: reuse::LineReuse::new(tiny || (
+                rec_threads == 2
+                    && det.file_name().is_some_and(|f| f == "PP-OCRv6_det_small.onnx")
+                    && rec.file_name().is_some_and(|f| f == "PP-OCRv6_rec_small.onnx")
+            )),
+            scratch: reuse::Scratch::default(),
+            reviewer: None,
+            review_counts: (0, 0),
+            review_threads: threads.clamp(1, 2),
             detector,
             recognizer,
+            batch_outputs: Vec::new(),
+            line_output: Vec::new(),
             parallel_recognition,
             limit: limit.max(320) as usize,
             profile: LineProfile::for_tier(tiny),
             det_resize: Resampler::new(DET_NORM, true),
+            menu_detector_input: Vec::new(),
+            menu_idle: 0,
+            menu_words: None,
+            menu_pixels: Vec::new(),
+            menu_layout: None,
             tensor: Vec::new(),
             components: Components::for_tier(tiny),
             boxes: Vec::new(),
@@ -120,19 +312,82 @@ impl RustOcr {
         })
     }
 
-    pub(crate) fn recognize(&mut self, frame: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn Error>> {
+    pub(crate) fn recognize(&mut self, frame: &Bgra<'_>, mode: ReadMode) -> Result<Vec<Word>, Box<dyn Error>> {
         let image = Region::full(frame);
         validate_frame(frame, image)?;
-        let scale = (self.limit as f32 / image.w.max(image.h) as f32).min(1.0);
-        let w = ((image.w as f32 * scale).round() as usize).clamp(32, self.limit);
-        let h = ((image.h as f32 * scale).round() as usize).clamp(32, self.limit);
+        let incremental = mode == ReadMode::Menu;
+        if incremental {
+            self.menu_idle = 0;
+        } else if mode == ReadMode::Full && self.menu_idle < 16 {
+            self.menu_idle += 1;
+            if self.menu_idle == 16 {
+                // A sustained switch away from menus releases image storage.
+                // Do not count field/card rereads or drop the active ORT tensor.
+                self.menu_layout = None;
+                self.menu_pixels = Vec::new();
+                self.menu_detector_input = Vec::new();
+                self.cache = reuse::MenuCache::default();
+                self.prior = reuse::MenuCache::default();
+                self.scratch = reuse::Scratch::default();
+            }
+        }
+        let start = Instant::now();
+        let mut times = OcrTimings::default();
+        // A single card is only a hint. A miss falls back to the ordinary
+        // band read. Never resize the full page or the menu cache differently.
+        let limit = if mode == ReadMode::Card { self.limit.min(704) } else { self.limit };
+        let scale = (limit as f32 / image.w.max(image.h) as f32).min(1.0);
+        let w = ((image.w as f32 * scale).round() as usize).clamp(32, limit);
+        let h = ((image.h as f32 * scale).round() as usize).clamp(32, limit);
         let (iw, ih) = (w.next_multiple_of(32), h.next_multiple_of(32));
 
-        {
-            self.tensor.resize(3 * iw * ih, 0.0);
-            self.det_resize.write(frame, image, (w, h), iw, &mut self.tensor);
-            let input = TensorRef::from_array_view(([1, 3, ih, iw], self.tensor.as_slice()))?;
+        // Only the detector is a pure function of these resized pixels.
+        // Recheck the original pixels for every line, including on a hit.
+        let layout = (frame.w, frame.h);
+        let previous = self.menu_layout.take();
+        // A byte-for-byte match also proves equality of the detector input.
+        // Keep the ordinary tensor comparison for changed or padded captures.
+        // Only cache packed menus up to 1080p, never a borrowed capture buffer.
+        let pixels = incremental.then_some(frame).filter(|f| {
+            f.stride as usize == image.w * 4 && image.w * image.h <= 1920 * 1080
+        }).map(|f| &f.data[..image.w * image.h * 4]);
+        let identical = previous == Some(layout)
+            && pixels.is_some_and(|p| p == self.menu_pixels);
+        // A full pixel match includes all text crops and their padding. Never
+        // reuse a partial or failed result, or a result from a different mode.
+        if identical {
+            if let Some(saved) = &mut self.menu_words {
+                saved.interrupted = false;
+                times.preprocess = start.elapsed();
+                times.lines = saved.lines;
+                times.cached = times.lines;
+                self.menu_layout = previous;
+                self.timings = times;
+                return Ok(saved.words.clone());
+            }
+        }
+        // Keep the old snapshot only for a single changed, packed menu.
+        // Forced reads, padded frames and layout changes break the chain.
+        let saved = self.menu_words.take().filter(|s| !s.interrupted
+            && pixels.is_some() && previous == Some(layout));
+        let len = 3 * iw * ih;
+        // On an exact hit the detector never consumes a tensor. Leave the
+        // recognition buffer at its current size until a real miss.
+        let tensor = tensor_view(&mut self.tensor, if identical { 0 } else { len });
+        // Parallel resize reduced preprocessing time on both tiers, but
+        // increased end-to-end latency with the heavier Small detector.
+        let resize_pool = self.pool.as_ref().filter(|_| self.profile.parallel_resize);
+        if !identical {
+            self.det_resize.write_with_pool(frame, image, (w, h), iw, tensor, resize_pool);
+        }
+        let retain = incremental && len <= 3 * 1024 * 1024;
+        let unchanged = retain && previous == Some(layout)
+            && (identical || self.menu_detector_input.get(..len).is_some_and(|old| same_input(old, tensor)));
+        times.preprocess = start.elapsed();
+        if !unchanged {
+            let input = TensorRef::from_array_view(([1, 3, ih, iw], &*tensor))?;
             let result = self.detector.run(ort::inputs![input])?;
+            times.detect = start.elapsed().saturating_sub(times.preprocess);
             if result.len() == 0 {
                 return Err("Missing OCR detector output".into());
             }
@@ -152,44 +407,202 @@ impl RustOcr {
                 ph,
                 (image.w as f32 / w as f32 * iw as f32 / pw as f32,
                  image.h as f32 / h as f32 * ih as f32 / ph as f32),
+                mode == ReadMode::Field,
                 &mut self.boxes,
             );
+
+            self.lines.clear();
+            self.lines.extend(self.boxes.iter().filter_map(|&bounds| {
+                if mode == ReadMode::Field {
+                    Line::new(bounds, image, REREAD_MAX_W as usize, 16)
+                } else {
+                    Line::new(bounds, image, self.profile.max_width, self.profile.bucket_width)
+                }
+            }));
+            self.lines.sort_by_key(|l| l.padded_width);
+            if retain {
+                std::mem::swap(&mut self.menu_detector_input, &mut self.tensor);
+            }
+        }
+        let keep_previous = retain && !unchanged && saved.is_some();
+        if retain && !identical && !keep_previous {
+            self.menu_pixels.clear();
+            // Seed a packed snapshot on menu entry, then refresh it only
+            // after detector hits. Dynamic switches should not copy a full
+            // BGRA image every frame. An empty buffer cannot match a frame.
+            if let Some(bytes) = pixels {
+                if self.menu_pixels.capacity() > bytes.len().saturating_mul(3) {
+                    self.menu_pixels = Vec::new();
+                }
+                if previous != Some(layout) || unchanged {
+                    self.menu_pixels.reserve_exact(bytes.len());
+                    self.menu_pixels.extend_from_slice(bytes);
+                }
+            } else {
+                self.menu_pixels = Vec::new();
+            }
         }
 
-        self.lines.clear();
-        self.lines.extend(self.boxes.iter().filter_map(|&bounds| {
-            Line::new(bounds, image, self.profile.max_width, self.profile.bucket_width)
-        }));
-        self.lines.sort_by_key(|l| l.padded_width);
-
-        let mut words = Vec::with_capacity(self.lines.len());
-        let batches = self
-            .lines
-            .chunk_by(|a, b| a.padded_width == b.padded_width)
-            .flat_map(|bucket| bucket.chunks(self.profile.batch_size));
-        if self.parallel_recognition.is_empty() {
-            for batch in batches {
-                self.recognizer.run(frame, image, batch, &mut self.tensor, &mut words)?;
+        times.lines = self.lines.len();
+        times.boxes = start.elapsed().saturating_sub(times.preprocess + times.detect);
+        let recognition_start = Instant::now();
+        // Only compact verified menu overlaps. Forced reads, static menus
+        // and unrelated page transitions retain the original batch shapes.
+        let checked = incremental && !identical && self.line_reuse.enabled();
+        let plan = checked && self.cache.partial(frame, &self.lines, &mut self.scratch);
+        if plan {
+            self.prior.fill_misses(frame, &mut self.scratch);
+        }
+        let mut infer = |active: &[Line], allow_batch_hits: bool| -> Result<(Vec<Word>, usize), Box<dyn Error>> {
+            let mut cached_count = 0;
+            let batches = active.chunk_by(|a,b| a.padded_width == b.padded_width)
+                .flat_map(|bucket| bucket.chunks(self.profile.batch_size));
+            // Serial reads can decode straight into the final vector. This also
+            // covers short ROI reads on machines with a recognition pool.
+            if self.pool.is_none() || batches.clone().nth(1).is_none() {
+                let mut words = Vec::with_capacity(active.len());
+                for batch in batches {
+                    if let Some(hit) = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten() {
+                        cached_count += batch.len();
+                        words.extend(hit);
+                    } else {
+                        self.recognizer.run(frame, image, batch, &mut self.tensor, &mut words)?;
+                    }
+                }
+                if words.len() != active.len() { return Err("Missing OCR line".into()); }
+                return Ok((words, cached_count));
             }
+            // Count batches without allocating a second job list. Reuse only
+            // vector capacity, never text or partial results from a failed run.
+            let count = batches.clone().count();
+            let output = &mut self.batch_outputs;
+            if output.len() < count {
+                output.resize_with(count, Vec::new);
+            }
+            let mut pending = Vec::with_capacity(count);
+            for (batch, slot) in batches.zip(output.iter_mut()) {
+                slot.clear();
+                if let Some(hit) = allow_batch_hits.then(|| self.cache.batch(frame, batch)).flatten() {
+                    cached_count += batch.len();
+                    slot.extend(hit);
+                } else {
+                    slot.reserve(batch.len());
+                    pending.push((batch, slot));
+                }
+            }
+            if let Some(pool) = self.pool.as_ref().filter(|_| pending.len() > 1) {
+                recognize_parallel(pool, frame, image, &mut self.recognizer, &mut self.tensor,
+                    &mut self.parallel_recognition, pending, self.profile.direct_batches)?;
+            } else {
+                for (batch, slot) in pending {
+                    self.recognizer.run(frame, image, batch, &mut self.tensor, slot)?;
+                }
+            }
+            let mut words = Vec::with_capacity(active.len());
+            for batch in &mut output[..count] {
+                words.append(batch);
+            }
+            output.truncate(128);
+            if words.len() != active.len() { return Err("Missing OCR line".into()); }
+            Ok((words, cached_count))
+        };
+        let (mut words, cached) = if plan {
+            let misses = &self.scratch.misses;
+            let result = infer(misses, false).and_then(|(fresh, _)| {
+                self.cache.merge(&self.prior, &self.scratch, fresh).ok_or_else(|| "Incomplete OCR merge".into())
+            });
+            match result {
+                Ok(merged) if !self.line_reuse.audit_due() => (merged, self.lines.len() - misses.len()),
+                Ok(merged) => {
+                    // Different ORT batch shapes can change scores on some CPUs.
+                    // Return the control read and lock out compaction on disagreement.
+                    let full = infer(&self.lines, false)?;
+                    self.line_reuse.verify(&merged, &full.0);
+                    full
+                }
+                Err(err) => {
+                    self.line_reuse.disable();
+                    eprintln!("[GoRustOcr] OCR 增量识别失败，恢复原批次：{err}");
+                    infer(&self.lines, false)?
+                }
+            }
+        } else if let Some(words) = checked.then(|| {
+            self.cache.complete(&self.lines, &self.scratch, self.profile.batch_size)
+        }).flatten() {
+            (words, self.lines.len())
         } else {
-            let jobs: Vec<_> = batches.collect();
-            match jobs.as_slice() {
-                [] => {}
-                [batch] => self.recognizer.run(frame, image, batch, &mut self.tensor, &mut words)?,
-                _ => recognize_parallel(
-                    frame,
-                    image,
-                    &mut self.recognizer,
-                    &mut self.tensor,
-                    &mut self.parallel_recognition,
-                    &jobs,
-                    &mut words,
-                )?,
+            infer(&self.lines, incremental)?
+        };
+        times.cached = cached;
+        if incremental && (times.cached != self.lines.len() || self.lines.is_empty()) {
+            if plan && self.line_reuse.enabled() {
+                std::mem::swap(&mut self.cache, &mut self.prior);
+            } else {
+                self.prior = reuse::MenuCache::default();
             }
+            self.cache.store(frame, &self.lines, &words, self.profile.batch_size);
         }
+        words.retain(|w| !w.text.trim().is_empty());
         reading_order(&mut words);
+        // Publish only after inference succeeds. If the intervening read fails,
+        // its detector boxes must never pair with the old packed pixels.
+        self.menu_layout = retain.then_some(layout);
+        if keep_previous {
+            self.menu_words = saved.map(|mut result| {
+                result.interrupted = true;
+                result
+            });
+        } else if retain && !self.menu_pixels.is_empty() && !words.is_empty() && words.len() <= 128
+            && !plan {
+            self.menu_words = Some(MenuResult { words: words.clone(), lines: self.lines.len(), interrupted: false });
+        }
+        times.recognize = recognition_start.elapsed();
+        self.timings = times;
         Ok(words)
     }
+    /// Load just one Small line recognizer lazily. Missing/bad models are
+    /// remembered for this session so a failed load cannot block every tick.
+    pub(super) fn review_region(
+        &mut self, env: &Environment, dir: &Path, frame: &Bgra<'_>, bounds: [f32; 4],
+    ) -> Option<Word> {
+        let image = Region::full(frame);
+        validate_frame(frame, image).ok()?;
+        let [x0, y0, x1, y1] = bounds;
+        let line = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16)?;
+        self.review_counts.0 = self.review_counts.0.saturating_add(1);
+        let review_threads = self.review_threads;
+        let review = self.reviewer.get_or_insert_with(|| {
+            let load = || -> Result<Box<Recognition>, Box<dyn Error>> {
+                let dict = load_dictionary(&dir.join("v6/ppocrv6_small_dict.txt"))?;
+                let session = Session::builder(env)?
+                    .with_intra_threads(review_threads)?
+                    .with_intra_op_spinning(false)?
+                    .commit_from_file(dir.join("v6/PP-OCRv6_rec_small.onnx"))?;
+                Ok(Box::new(Recognition {
+                    session, dict, resize: Resampler::new(REC_NORM, false), decoder: Decoder::default(),
+                }))
+            };
+            load().map_err(|err| eprintln!("[OCR] Small 单行复核不可用：{err}")).ok()
+        }).as_mut()?;
+        let words = &mut self.line_output;
+        words.clear();
+        review.run(frame, image, &[line], &mut self.tensor, words).ok()?;
+        let word = words.pop().filter(|w| !w.text.trim().is_empty())?;
+        self.review_counts.1 = self.review_counts.1.saturating_add(1);
+        Some(word)
+    }
+
+    pub(crate) fn recognize_number(&mut self, frame: &Bgra<'_>) -> Result<Option<Word>, Box<dyn Error>> {
+        let image = Region::full(frame);
+        validate_frame(frame, image)?;
+        let bounds = TextBox { x0: 0., y0: 0., x1: image.w as f32, y1: image.h as f32 };
+        let Some(line) = Line::new(bounds, image, 320, 16) else { return Ok(None) };
+        let words = &mut self.line_output;
+        words.clear();
+        self.recognizer.run_inner(frame, image, &[line], &mut self.tensor, words, true)?;
+        Ok(words.pop())
+    }
+
     pub(crate) fn recognize_line(
         &mut self,
         frame: &Bgra<'_>,
@@ -201,9 +614,10 @@ impl RustOcr {
         let Some(line) = Line::new(TextBox { x0, y0, x1, y1 }, image, REREAD_MAX_W as usize, 16) else {
             return Ok(None);
         };
-        let mut words = Vec::with_capacity(1);
-        self.recognizer.run(frame, image, &[line], &mut self.tensor, &mut words)?;
-        Ok(words.pop())
+        let words = &mut self.line_output;
+        words.clear();
+        self.recognizer.run(frame, image, &[line], &mut self.tensor, words)?;
+        Ok(words.pop().filter(|w| !w.text.trim().is_empty()))
     }
 }
 
@@ -221,135 +635,14 @@ impl Line {
     }
 }
 
-struct Recognition {
-    session: Session,
-    dict: Arc<[String]>,
-    resize: Resampler,
-    decoder: Decoder,
-}
-
-type RecognitionJob<'a> = (usize, &'a [Line]);
-type RecognizedBatch = (usize, Vec<Word>);
-
-impl Recognition {
-    fn run_jobs(
-        &mut self,
-        frame: &Bgra<'_>,
-        image: Region,
-        tensor: &mut Vec<f32>,
-        jobs: Vec<RecognitionJob<'_>>,
-    ) -> Result<Vec<RecognizedBatch>, String> {
-        jobs.into_iter().map(|(index, batch)| {
-            let mut words = Vec::with_capacity(batch.len());
-            self.run(frame, image, batch, tensor, &mut words)
-                .map_err(|err| err.to_string())?;
-            Ok((index, words))
-        }).collect()
-    }
-    fn run(
-        &mut self,
-        frame: &Bgra<'_>,
-        image: Region,
-        batch: &[Line],
-        tensor: &mut Vec<f32>,
-        words: &mut Vec<Word>,
-    ) -> Result<(), Box<dyn Error>> {
-        let width = batch[0].padded_width;
-        let sample = 3 * LINE_HEIGHT * width;
-        tensor.resize(batch.len() * sample, 0.0);
-        for (row, line) in tensor.chunks_exact_mut(sample).zip(batch) {
-            self.resize.write(frame, line.crop, (line.width, LINE_HEIGHT), width, row);
-        }
-        let input = TensorRef::from_array_view((
-            [batch.len(), 3, LINE_HEIGHT, width],
-            tensor.as_slice(),
-        ))?;
-        let result = self.session.run(ort::inputs![input])?;
-        if result.len() == 0 {
-            return Err("Missing OCR recognizer output".into());
-        }
-        let (shape, values) = result[0].try_extract_tensor::<f32>()?;
-        let [n, first, second] = shape.as_ref() else {
-            return Err("Invalid OCR recognizer shape".into());
-        };
-        let (first, second) = (usize::try_from(*first)?, usize::try_from(*second)?);
-        let is_classes = |size| size == self.dict.len() + 1 || size == self.dict.len() + 2;
-        let (steps, classes, time_major) = match (is_classes(first), is_classes(second)) {
-            (false, true) => (first, second, true),
-            (true, _) => (second, first, false),
-            _ => return Err("OCR recognizer output does not match its dictionary".into()),
-        };
-        let per_line = steps
-            .checked_mul(classes)
-            .filter(|&size| size > 0)
-            .ok_or("Empty OCR recognizer output")?;
-        if *n != batch.len() as i64 || values.len() != per_line.saturating_mul(batch.len()) {
-            return Err("Incomplete OCR recognizer output".into());
-        }
-        for (row, line) in values.chunks_exact(per_line).zip(batch) {
-            let (text, score) = self.decoder.decode(row, steps, classes, time_major, &self.dict);
-            if !text.trim().is_empty() {
-                let b = line.bounds;
-                let x0 = b.x0 / image.w as f32;
-                let y0 = b.y0 / image.h as f32;
-                words.push(Word {
-                    text,
-                    x: x0,
-                    y: y0,
-                    w: (b.x1 / image.w as f32).min(1.0) - x0,
-                    h: (b.y1 / image.h as f32).min(1.0) - y0,
-                    score,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Give the largest batches to separate workers first. Put results back in
-/// batch order so equal-position ties keep the same reading order.
-fn recognize_parallel(
-    frame: &Bgra<'_>,
-    image: Region,
-    primary: &mut Recognition,
-    primary_tensor: &mut Vec<f32>,
-    workers: &mut [(Recognition, Vec<f32>)],
-    batches: &[&[Line]],
-    words: &mut Vec<Word>,
-) -> Result<(), Box<dyn Error>> {
-    let mut ordered: Vec<_> = batches.iter().copied().enumerate().collect();
-    ordered.sort_by_key(|(_, batch)| std::cmp::Reverse(batch.len() * batch[0].padded_width));
-    let count = (workers.len() + 1).min(batches.len());
-    let mut lanes = vec![(0, Vec::new()); count];
-    for (index, batch) in ordered {
-        let (cost, jobs) = lanes.iter_mut().min_by_key(|(cost, _)| *cost).unwrap();
-        *cost += batch.len() * batch[0].padded_width;
-        jobs.push((index, batch));
-    }
-    let mut output = std::thread::scope(|scope| -> Result<Vec<_>, String> {
-        let mut lanes = lanes.into_iter();
-        let main = lanes.next().unwrap().1;
-        let tasks: Vec<_> = workers
-            .iter_mut()
-            .zip(lanes)
-            .map(|((worker, tensor), (_, jobs))| {
-                scope.spawn(move || worker.run_jobs(frame, image, tensor, jobs))
-            })
-            .collect();
-        let mut completed = primary.run_jobs(frame, image, primary_tensor, main);
-        for task in tasks {
-            let result = task.join().unwrap_or_else(|_| Err("Rust OCR 识别线程异常".to_owned()));
-            match (&mut completed, result) {
-                (Ok(completed), Ok(words)) => completed.extend(words),
-                (Ok(_), Err(err)) => completed = Err(err),
-                _ => {}
-            }
-        }
-        completed
-    })?;
-    output.sort_by_key(|(index, _)| *index);
-    words.extend(output.into_iter().flat_map(|(_, words)| words));
-    Ok(())
+#[test]
+fn tensor_reuse_exposes_only_the_required_shape() {
+    let mut data = vec![1.0; 4096];
+    let ptr = data.as_ptr();
+    tensor_view(&mut data, 24).fill(2.0);
+    assert_eq!(tensor_view(&mut data, 120).len(), 120);
+    assert_eq!(data[24], 1.0);
+    assert_eq!(data.as_ptr(), ptr);
 }
 
 fn validate_frame(frame: &Bgra<'_>, image: Region) -> Result<(), Box<dyn Error>> {
